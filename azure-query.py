@@ -14,6 +14,39 @@ subscription_client = SubscriptionClient(credential)
 def extract_resource_group(resource_id):
     return resource_id.split("/")[4]  # Resource group is always the 5th item
 
+# Helper function to get NSG rules
+def get_nsg_rules(network_client, nsg_id):
+    if not nsg_id:
+        return []
+        
+    resource_group = extract_resource_group(nsg_id)
+    nsg_name = nsg_id.split('/')[-1]
+    
+    try:
+        nsg = network_client.network_security_groups.get(resource_group, nsg_name)
+        
+        rules = []
+        # Process security rules
+        for rule in nsg.security_rules:
+            rules.append({
+                "name": rule.name,
+                "priority": rule.priority,
+                "direction": rule.direction,
+                "access": rule.access,
+                "protocol": rule.protocol,
+                "source_address_prefix": rule.source_address_prefix or ', '.join(rule.source_address_prefixes or []),
+                "source_port_range": rule.source_port_range or ', '.join(rule.source_port_ranges or []),
+                "destination_address_prefix": rule.destination_address_prefix or ', '.join(rule.destination_address_prefixes or []),
+                "destination_port_range": rule.destination_port_range or ', '.join(rule.destination_port_ranges or [])
+            })
+        
+        # Sort rules by priority
+        rules.sort(key=lambda x: x["priority"])
+        return rules
+    except Exception as e:
+        print(f"Warning: Could not retrieve NSG rules for {nsg_name}. Error: {e}")
+        return []
+
 # Collect all VNets and their details across selected subscriptions
 def get_vnet_topology_for_selected_subscriptions(subscription_ids):
     network_data = {"hub": {}, "spokes": []}
@@ -59,22 +92,30 @@ def get_vnet_topology_for_selected_subscriptions(subscription_ids):
             resource_group_name = extract_resource_group(vnet.id)
             subnet_names = [subnet.name for subnet in vnet.subnets]
 
+            subnets_info = []
+            for subnet in vnet.subnets:
+                # Get NSG rules if NSG exists
+                nsg_rules = get_nsg_rules(network_client, subnet.network_security_group.id if subnet.network_security_group else None)
+                
+                subnet_info = {
+                    "name": subnet.name,
+                    "address": (
+                        subnet.address_prefixes[0]
+                        if hasattr(subnet, "address_prefixes") and subnet.address_prefixes
+                        else subnet.address_prefix or "N/A"
+                    ),
+                    "nsg": 'Yes' if subnet.network_security_group else 'No',
+                    "nsg_name": subnet.network_security_group.id.split('/')[-1] if subnet.network_security_group else None,
+                    "nsg_rules": nsg_rules,
+                    "udr": 'Yes' if subnet.route_table else 'No',
+                    "route_table_name": subnet.route_table.id.split('/')[-1] if subnet.route_table else None
+                }
+                subnets_info.append(subnet_info)
+
             vnet_info = {
                 "name": vnet.name,
                 "address_space": vnet.address_space.address_prefixes[0],
-                "subnets": [
-                    {
-                        "name": subnet.name,
-                        "address": (
-                            subnet.address_prefixes[0]
-                            if hasattr(subnet, "address_prefixes") and subnet.address_prefixes
-                            else subnet.address_prefix or "N/A"
-                        ),
-                        "nsg": 'Yes' if subnet.network_security_group else 'No',
-                        "udr": 'Yes' if subnet.route_table else 'No'
-                    }
-                    for subnet in vnet.subnets
-                ],
+                "subnets": subnets_info,
                 "peerings": [],
                 "subscription_name": subscription_name,
                 "expressroute": "Yes" if "GatewaySubnet" in subnet_names else "No",
@@ -84,7 +125,7 @@ def get_vnet_topology_for_selected_subscriptions(subscription_ids):
 
             peerings = network_client.virtual_network_peerings.list(resource_group_name, vnet.name)
             for peering in peerings:
-                vnet_info["peerings"].append(peering.name)
+                vnet_info["peerings"].append(peering.remote_virtual_network.id.split("/")[-1])
 
             vnet_info["peerings_count"] = len(vnet_info["peerings"])
             vnet_candidates.append(vnet_info)
