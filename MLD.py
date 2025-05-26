@@ -1,10 +1,15 @@
 import json
 import logging
 from lxml import etree
-# Configure logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+import subprocess
+import os
+import platform
+import tempfile
 
-def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
+def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file, export_png=True):
+    # Configure logging
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
     # Load the topology JSON data
     with open(topology_file, 'r') as file:
         topology = json.load(file)
@@ -31,10 +36,24 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
     etree.SubElement(root, "mxCell", id="0")  # Root cell
     etree.SubElement(root, "mxCell", id="1", parent="0")  # Parent cell for all shapes
 
+    # Calculate the size needed for NSG rules
+    def calculate_nsg_size(nsg_rules):
+        if not nsg_rules:
+            return 0
+        # Each rule takes approximately 80 pixels in height (20px per line × 4 lines per rule)
+        return len(nsg_rules) * 80 + 30  # 30px for the header
+
     # Add Hub VNet
     hub_id = "hub"
     num_subnets = len(hub_vnet.get("subnets", []))
-    vnet_height = 50 if hub_vnet.get("type") == "virtual_hub" else 30 + (num_subnets * 30)
+    
+    # Calculate extra height needed for NSG rules in hub
+    extra_nsg_height = 0
+    for subnet in hub_vnet.get("subnets", []):
+        if subnet.get("nsg", "").lower() == "yes" and subnet.get("nsg_rules"):
+            extra_nsg_height += calculate_nsg_size(subnet.get("nsg_rules", []))
+    
+    vnet_height = 50 if hub_vnet.get("type") == "virtual_hub" else 30 + (num_subnets * 30) + extra_nsg_height
 
     hub = etree.SubElement(
         root,
@@ -48,7 +67,7 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
     etree.SubElement(
         hub,
         "mxGeometry",
-        attrib={"x": "200", "y": "400", "width": "400", "height": str(vnet_height), "as": "geometry"},
+        attrib={"x": "200", "y": "400", "width": "550", "height": str(vnet_height), "as": "geometry"},
     )
 
     # Add vnet-image to the bottom right of the Hub
@@ -63,7 +82,7 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
     etree.SubElement(
         image,
         "mxGeometry",
-        attrib={"x": "580", "y": str(400 + vnet_height - 10), "width": "20", "height": "20", "as": "geometry"},
+        attrib={"x": "730", "y": str(400 + vnet_height - 10), "width": "20", "height": "20", "as": "geometry"},
     )
     
     # If the hub is a virtual hub, show the Virtual Hub icon on the left
@@ -83,7 +102,7 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
         )
     
     # Add extra icons for ExpressRoute, Firewall, VPN Gateway if applicable
-    icon_x_base = 560  # Starting from right edge of hub
+    icon_x_base = 710  # Starting from right edge of hub
     icon_y = 400 + vnet_height - 10
     icon_spacing = -25  # Distance between icons
 
@@ -134,9 +153,63 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
             attrib={"x": str(icon_x_base), "y": str(icon_y), "width": "20", "height": "20", "as": "geometry"},
         )
         
+    # Helper function to create NSG rules section
+    def create_nsg_rules_section(parent_cell, rules, x_pos, y_pos, cell_id_prefix):
+        if not rules:
+            return y_pos
+
+        # Create a container for NSG rules
+        nsg_container = etree.SubElement(
+            root,
+            "mxCell",
+            id=f"{cell_id_prefix}_nsg_container",
+            style="shape=rectangle;rounded=1;whiteSpace=wrap;html=1;strokeColor=#000000;fontColor=#000000;fillColor=#f9f7f7;align=left;verticalAlign=top;dashed=1;",
+            vertex="1",
+            parent=parent_cell,
+        )
+        nsg_container.set("value", "NSG Rules:")
+        
+        container_height = calculate_nsg_size(rules)
+        etree.SubElement(
+            nsg_container,
+            "mxGeometry",
+            attrib={"x": str(x_pos), "y": str(y_pos), "width": "500", "height": str(container_height), "as": "geometry"},
+        )
+        
+        # Add individual rules
+        rule_y = 25  # Start after the header
+        for i, rule in enumerate(rules):
+            rule_cell = etree.SubElement(
+                root,
+                "mxCell",
+                id=f"{cell_id_prefix}_rule_{i}",
+                style="shape=rectangle;rounded=1;whiteSpace=wrap;html=1;strokeColor=#d6d6d6;fontColor=#333333;fillColor=#f5f5f5;align=left;verticalAlign=top;spacingLeft=5;fontSize=11;",
+                vertex="1",
+                parent=f"{cell_id_prefix}_nsg_container",
+            )
+            
+            # Format the rule text
+            rule_text = (
+                f"{rule['name']} (Priority: {rule['priority']})\n"
+                f"{rule['direction']} {rule['access']} {rule['protocol']}\n"
+                f"From: {rule['source_address_prefix']} Ports: {rule['source_port_range']}\n"
+                f"To: {rule['destination_address_prefix']} Ports: {rule['destination_port_range']}"
+            )
+            rule_cell.set("value", rule_text)
+            
+            etree.SubElement(
+                rule_cell,
+                "mxGeometry",
+                attrib={"x": "10", "y": str(rule_y), "width": "480", "height": "70", "as": "geometry"},
+            )
+            
+            rule_y += 80  # Move to next rule position
+            
+        return y_pos + container_height
 
     # Add subnets to the Hub if it's a regular VNet
     if hub_vnet.get("type") != "virtual_hub":
+        y_offset = 35
         for subnet_index, subnet in enumerate(hub_vnet.get("subnets", [])):
             subnet_cell = etree.SubElement(
                 root,
@@ -147,15 +220,18 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
                 parent=hub_id,
             )
             subnet_cell.set("value", f"{subnet['name']} {subnet['address']}")
-            y_offset = 35 + subnet_index * 30
-            etree.SubElement(subnet_cell, "mxGeometry", attrib={"x": "25", "y": str(y_offset), "width": "350", "height": "20", "as": "geometry"})
+            etree.SubElement(
+                subnet_cell,
+                "mxGeometry",
+                attrib={"x": "25", "y": str(y_offset), "width": "500", "height": "20", "as": "geometry"},
+            )
 
-            #Add NSG icon if NSG is attached to the subnet
+            # Add NSG icon if NSG is attached to the subnet
             if subnet.get("nsg", "").lower() == "yes":
                 nsg_icon = etree.SubElement(
                     root,
                     "mxCell",
-                    id=f"hub_subnet_{subnet_index}_nsg",
+                    id=f"hub_subnet_{subnet_index}_nsg_icon",
                     style="shape=image;html=1;image=img/lib/azure2/networking/Network_Security_Groups.svg;",
                     vertex="1",
                     parent=hub_id,
@@ -166,7 +242,11 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
                     attrib={"x": "25", "y": str(y_offset), "width": "20", "height": "20", "as": "geometry"},
                 )
 
-            #Add UDR icon if UDR is attached to the subnet
+                # Add NSG rules below this subnet
+                y_offset += 25
+                y_offset = create_nsg_rules_section(hub_id, subnet.get("nsg_rules", []), 25, y_offset, f"hub_subnet_{subnet_index}")
+                
+            # Add UDR icon if UDR is attached to the subnet
             if subnet.get("udr", "").lower() == "yes":
                 udr_icon = etree.SubElement(
                     root,
@@ -179,8 +259,10 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
                 etree.SubElement(
                     udr_icon,
                     "mxGeometry",
-                    attrib={"x": "355", "y": str(y_offset), "width": "20", "height": "20", "as": "geometry"},
+                    attrib={"x": "505", "y": str(y_offset - 25), "width": "20", "height": "20", "as": "geometry"},
                 )
+            
+            y_offset += 30
 
     # Dynamic spacing for spokes
     start_y = 200
@@ -216,8 +298,15 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
         for idx, spoke in enumerate(spokes_list):
             spoke_id = f"{side}_spoke{idx}"
             y_position = current_y
+            
+            # Calculate extra height needed for NSG rules
+            extra_nsg_height = 0
+            for subnet in spoke.get("subnets", []):
+                if subnet.get("nsg", "").lower() == "yes" and subnet.get("nsg_rules"):
+                    extra_nsg_height += calculate_nsg_size(subnet.get("nsg_rules", []))
+            
             num_subnets = len(spoke.get("subnets", []))
-            vnet_height = 30 + (num_subnets * 30)
+            vnet_height = 30 + (num_subnets * 30) + extra_nsg_height
 
             spoke_cell = etree.SubElement(
                 root,
@@ -231,8 +320,9 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
             etree.SubElement(
                 spoke_cell,
                 "mxGeometry",
-                attrib={"x": str(base_x), "y": str(y_position), "width": "400", "height": str(40 + (num_subnets * 30)), "as": "geometry"},
+                attrib={"x": str(base_x), "y": str(y_position), "width": "550", "height": str(vnet_height), "as": "geometry"},
             )
+            
             #Add vNet icon to spokes
             image = etree.SubElement(
                 root,
@@ -246,14 +336,16 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
                 image,
                 "mxGeometry",
                 attrib={
-                    "x": str(base_x + 380),
-                    "y": str(y_position + vnet_height),
+                    "x": str(base_x + 530),
+                    "y": str(y_position + vnet_height - 10),
                     "width": "20",
                     "height": "20",
                     "as": "geometry",
                 },
             )
+            
             #Add subnets to vNets
+            y_subnet_offset = 40
             for subnet_index, subnet in enumerate(spoke.get("subnets", [])):
                 subnet_cell = etree.SubElement(
                     root,
@@ -267,14 +359,15 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
                 etree.SubElement(
                     subnet_cell,
                     "mxGeometry",
-                    attrib={"x": "25", "y": str(40 + (subnet_index * 30)), "width": "350", "height": "20", "as": "geometry"},
+                    attrib={"x": "25", "y": str(y_subnet_offset), "width": "500", "height": "20", "as": "geometry"},
                 )
+                
                 #Add NSG icon if NSG is connected to the subnet
                 if subnet.get("nsg", "").lower() == "yes":
                     nsg_icon = etree.SubElement(
                         root,
                         "mxCell",
-                        id=f"{spoke_id}_subnet_{subnet_index}_nsg",
+                        id=f"{spoke_id}_subnet_{subnet_index}_nsg_icon",
                         style="shape=image;html=1;image=img/lib/azure2/networking/Network_Security_Groups.svg;",
                         vertex="1",
                         parent=spoke_id,
@@ -282,8 +375,13 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
                     etree.SubElement(
                         nsg_icon,
                         "mxGeometry",
-                        attrib={"x": "25", "y": str(40 + (subnet_index * 30)), "width": "20", "height": "20", "as": "geometry"},
+                        attrib={"x": "25", "y": str(y_subnet_offset), "width": "20", "height": "20", "as": "geometry"},
                     )
+
+                    # Add NSG rules below this subnet if they exist
+                    y_subnet_offset += 25
+                    y_subnet_offset = create_nsg_rules_section(spoke_id, subnet.get("nsg_rules", []), 25, y_subnet_offset, f"{spoke_id}_subnet_{subnet_index}")
+                    
                 #Add UDR icon if UDR is connected to the subnet
                 if subnet.get("udr", "").lower() == "yes":
                     udr_icon = etree.SubElement(
@@ -297,8 +395,11 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
                     etree.SubElement(
                         udr_icon,
                         "mxGeometry",
-                        attrib={"x": "355", "y": str(40 + (subnet_index * 30)), "width": "20", "height": "20", "as": "geometry"},
+                        attrib={"x": "505", "y": str(y_subnet_offset - 25), "width": "20", "height": "20", "as": "geometry"},
                     )
+                
+                y_subnet_offset += 30
+            
             #Add connections between hub and spokes
             edge = etree.SubElement(
                 root,
@@ -315,20 +416,29 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
 
             if side == "left":
                 etree.SubElement(edge_points, "mxPoint", attrib={"x": "200", "y": str(y_position + 25)})
-                etree.SubElement(edge_points, "mxPoint", attrib={"x": str(base_x + 400), "y": str(y_position + 25)})
+                etree.SubElement(edge_points, "mxPoint", attrib={"x": str(base_x + 550), "y": str(y_position + 25)})
             else:
-                etree.SubElement(edge_points, "mxPoint", attrib={"x": "600", "y": str(y_position + 25)})
+                etree.SubElement(edge_points, "mxPoint", attrib={"x": "750", "y": str(y_position + 25)})
                 etree.SubElement(edge_points, "mxPoint", attrib={"x": str(base_x), "y": str(y_position + 25)})
 
             current_y += vnet_height + padding
+            
+        return current_y
 
-    draw_spokes(right_spokes, "right", 700, current_y_right)
-    draw_spokes(left_spokes, "left", -400, current_y_left)
+    draw_spokes(right_spokes, "right", 850, current_y_right)
+    draw_spokes(left_spokes, "left", -450, current_y_left)
 
     # Add non-peered spokes to the far right
     for index, spoke in enumerate(non_peered_spokes):
         y_position = current_y_nonpeered
-        vnet_height = 40 + (len(spoke.get("subnets", [])) * 30)
+        
+        # Calculate extra height needed for NSG rules
+        extra_nsg_height = 0
+        for subnet in spoke.get("subnets", []):
+            if subnet.get("nsg", "").lower() == "yes" and subnet.get("nsg_rules"):
+                extra_nsg_height += calculate_nsg_size(subnet.get("nsg_rules", []))
+                
+        vnet_height = 40 + (len(spoke.get("subnets", [])) * 30) + extra_nsg_height
         spoke_id = f"nonpeered_spoke{index}"
 
         spoke_cell = etree.SubElement(
@@ -343,8 +453,9 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
         etree.SubElement(
             spoke_cell,
             "mxGeometry",
-            attrib={"x": "1200", "y": str(y_position), "width": "400", "height": str(vnet_height), "as": "geometry"},
+            attrib={"x": "1500", "y": str(y_position), "width": "550", "height": str(vnet_height), "as": "geometry"},
         )
+        
         #Add VNET icon
         image = etree.SubElement(
             root,
@@ -357,40 +468,47 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
         etree.SubElement(
             image,
             "mxGeometry",
-            attrib={"x": "1580", "y": str(y_position + vnet_height - 10), "width": "20", "height": "20", "as": "geometry"},
+            attrib={"x": "2030", "y": str(y_position + vnet_height - 10), "width": "20", "height": "20", "as": "geometry"},
         )
         
         #Add subnets to the non-peered spokes
+        y_subnet_offset = 40
         for subnet_index, subnet in enumerate(spoke.get("subnets", [])):
             subnet_cell = etree.SubElement(
-                    root,
-                    "mxCell",
-                    id=f"{spoke_id}_subnet_{subnet_index}",
-                    style="shape=rectangle;rounded=1;whiteSpace=wrap;html=1;strokeColor=#C8C6C4;fontColor=#323130;fillColor=#FAF9F8",
-                    vertex="1",
-                    parent=spoke_id,
+                root,
+                "mxCell",
+                id=f"{spoke_id}_subnet_{subnet_index}",
+                style="shape=rectangle;rounded=1;whiteSpace=wrap;html=1;strokeColor=#C8C6C4;fontColor=#323130;fillColor=#FAF9F8",
+                vertex="1",
+                parent=spoke_id,
             )
             subnet_cell.set("value", f"{subnet['name']} {subnet['address']}")
             etree.SubElement(
-                    subnet_cell,
-                    "mxGeometry",
-                    attrib={"x": "25", "y": str(40 + (subnet_index * 30)), "width": "350", "height": "20", "as": "geometry"},
-                )
+                subnet_cell,
+                "mxGeometry",
+                attrib={"x": "25", "y": str(y_subnet_offset), "width": "500", "height": "20", "as": "geometry"},
+            )
+            
             #Add NSG icon if NSG is present
             if subnet.get("nsg", "").lower() == "yes":
                 nsg_icon = etree.SubElement(
                     root,
                     "mxCell",
-                    id=f"{spoke_id}_subnet_{subnet_index}_nsg",
+                    id=f"{spoke_id}_subnet_{subnet_index}_nsg_icon",
                     style="shape=image;html=1;image=img/lib/azure2/networking/Network_Security_Groups.svg;",
                     vertex="1",
                     parent=spoke_id,
-                    )
+                )
                 etree.SubElement(
                     nsg_icon,
                     "mxGeometry",
-                    attrib={"x": "25", "y": str(40 + (subnet_index * 30)), "width": "20", "height": "20", "as": "geometry"},
-                    )
+                    attrib={"x": "25", "y": str(y_subnet_offset), "width": "20", "height": "20", "as": "geometry"},
+                )
+                
+                # Add NSG rules below this subnet if they exist
+                y_subnet_offset += 25
+                y_subnet_offset = create_nsg_rules_section(spoke_id, subnet.get("nsg_rules", []), 25, y_subnet_offset, f"{spoke_id}_subnet_{subnet_index}")
+                
             #Add UDR icon if UDR is present
             if subnet.get("udr", "").lower() == "yes":
                 udr_icon = etree.SubElement(
@@ -400,12 +518,14 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
                     style="shape=image;html=1;image=img/lib/azure2/networking/Route_Tables.svg;",
                     vertex="1",
                     parent=spoke_id,
-                    )
+                )
                 etree.SubElement(
                     udr_icon,
                     "mxGeometry",
-                     attrib={"x": "355", "y": str(40 + (subnet_index * 30)), "width": "20", "height": "20", "as": "geometry"},
-                    )
+                    attrib={"x": "505", "y": str(y_subnet_offset - 25), "width": "20", "height": "20", "as": "geometry"},
+                )
+                
+            y_subnet_offset += 30
 
         current_y_nonpeered += vnet_height + padding
 
@@ -414,10 +534,61 @@ def create_drawio_vnet_hub_and_spokes_diagram(filename, topology_file):
     with open(filename, "wb") as f:
         tree.write(f, encoding="utf-8", xml_declaration=True, pretty_print=True)
     logging.info(f"Draw.io diagram generated and saved to {filename}")
+    
+    # Export to PNG if requested
+    if export_png:
+        export_drawio_to_png(filename)
+
+def export_drawio_to_png(drawio_file):
+    """Export a draw.io file to PNG using the draw.io command line tool or alternatives"""
+    png_file = drawio_file.replace('.drawio', '.png')
+    
+    try:
+        # Try using drawio CLI if available
+        if platform.system() == 'Windows':
+            # Try common installation paths on Windows
+            drawio_paths = [
+                r'C:\Program Files\draw.io\draw.io.exe',
+                r'C:\Program Files (x86)\draw.io\draw.io.exe',
+                # Add more potential paths as needed
+            ]
+            
+            drawio_path = None
+            for path in drawio_paths:
+                if os.path.exists(path):
+                    drawio_path = path
+                    break
+            
+            if drawio_path:
+                cmd = [drawio_path, '-x', '-f', 'png', '-o', png_file, drawio_file]
+                subprocess.run(cmd, check=True)
+                logging.info(f"PNG exported successfully to {png_file}")
+                return True
+            
+        # If on Mac or Linux, try using drawio command
+        elif platform.system() in ['Darwin', 'Linux']:
+            # Check if drawio is in PATH
+            try:
+                cmd = ['drawio', '-x', '-f', 'png', '-o', png_file, drawio_file]
+                subprocess.run(cmd, check=True)
+                logging.info(f"PNG exported successfully to {png_file}")
+                return True
+            except (subprocess.SubprocessError, FileNotFoundError):
+                pass
+        
+        # Alternative method: Inform user they need to manually export
+        logging.warning("Could not automatically export to PNG. Please open the .drawio file with draw.io and export manually.")
+        print("NOTE: Automatic PNG export failed. Please open the .drawio file with draw.io and export manually.")
+        return False
+        
+    except Exception as e:
+        logging.error(f"Error exporting to PNG: {e}")
+        print(f"Error exporting to PNG: {e}")
+        return False
 
 # Generate the diagram from the JSON file
 if __name__ == "__main__":
-    logging.info("Starting MLD diagram generation...")
+    logging.info("Starting diagram generation...")
     create_drawio_vnet_hub_and_spokes_diagram("network_mld.drawio", "network_topology.json")
     logging.info("Diagram generation complete.")
     print("Diagram generation complete.")
